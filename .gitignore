@@ -1,0 +1,12 @@
+node_modules/
+dist/
+data/
+.env
+.env.*
+!.env.example
+test-results/
+playwright-report/
+*.log
+__pycache__/
+.DS_Store
+Thumbs.db
