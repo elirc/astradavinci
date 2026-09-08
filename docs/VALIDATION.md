@@ -1,30 +1,37 @@
-# Validation record
+# Validation record — 0.2
 
-Verified September 8, 2026 on Windows with Node.js 24.19.0 and Python 3.12.10.
+Verified September 8, 2026 on Windows with Node.js 24.19.0, Python 3.12.10, and Microsoft Edge.
 
 ## Automated checks
 
-- `npm.cmd test`: **18 passed**. Real HTTP requests exercise persistence and backups, concurrent save conflicts, malformed manifests, media import/download, ZIP contents and timings, scene removal without media loss, scene-plan import, loopback/origin restrictions, provider failures, cancellation, and interrupted-task recovery. Provider tests also exercise subprocess stdin, credential-override removal, cancellation, and response parsing.
-- `python -m unittest discover -s tests -p test_resolve.py -v`: **13 passed**. A fake Resolve API exercises new timeline creation, duplicate refusal, partial failures, absolute offsets, fractional-shot rounding shared with the JavaScript CSV/SRT exporter, malformed paths and media, source-rate errors, and post-save timing checks.
-- `npm.cmd run build`: **passed**. TypeScript checking and the production Vite build completed.
-- `npm.cmd audit --omit=dev --json`: **zero reported production vulnerabilities** at verification time.
+- `npm.cmd test`: **47 passed**. Covers real HTTP requests, v1 migration, durable saves, single-writer startup, revision conflicts and recovery, corrupted-project isolation, bounded history, editable attribution, media signatures/checksums, ZIP round trips and malicious archives, review-state invalidation, proposal preview/stale rejection, derived publishing checks, provider execution guards, and cancellation. A cancellation race found during testing was fixed by serializing task-state writes.
+- `python -m unittest discover -s tests -p test_resolve.py -v`: **17 passed**. Covers selected/reused takes, 30 fps clips and narration trims, source bounds, duplicate refusal, partial failures, timeline offsets, matching JavaScript/Python frame rounding, safe media paths, and saved-track readback using an offline Resolve stand-in.
+- `npm.cmd run build`: **passed**. TypeScript and the production Vite build completed. The JavaScript bundle is approximately 282 KB before compression.
+- `npm.cmd run test:browser`: **2 workflows passed**. The original learning workflow covers scene editing, saving/reopening, media upload, lessons, manual AI exchange, two-step proposal review, handoff download, and retaining media after scene deletion. The production workflow uploads an original playable VP8 clip, selects a take, saves release details/chapters, plays the final render, records a timestamped note, restores a revision, and reimports a complete ZIP with identical media checksums and publishing notes.
+- `npm.cmd audit --omit=dev --json`: **zero reported production dependency vulnerabilities** at verification time.
 
-- `npm.cmd run test:browser`: **1 end-to-end workflow passed** in Microsoft Edge. It verifies initial sample artwork, project creation, scene edits/reordering, save/reload, independent lesson progress, media upload, manual prompt exchange, invalid and valid scene-plan import, the downloaded Resolve ZIP, scene deletion without asset loss, and a 390-pixel mobile layout without horizontal overflow. No JavaScript page errors occurred. Desktop and mobile screenshots were inspected.
+In total, **66 tests passed**. Browser workflows use an isolated data directory and an account-status fixture; application HTTP routes and media files are real. They do not consume an AI subscription. Desktop and 390-pixel mobile screenshots were inspected, with no JavaScript page errors or horizontal overflow. The small VP8 fixture is original browser-recorded test footage. Recording that footage during every test proved unreliable in headless Edge, so the checked-in valid capture is used for repeatable playback tests.
 
-In total, **32 tests passed**. Browser tests use a separate project directory and a server-side account-status fixture; all application HTTP requests are real, and they do not consume AI subscription usage. Set `ASTRA_TRACE=1` when running browser tests if a Playwright trace is needed.
+GitHub Actions now runs the offline Node/Python checks and production build on Windows. Edge workflows remain available locally. Set `ASTRA_TRACE=1` to retain a trace for a failed browser run.
 
-The ZIP downloaded by the browser test was also extracted and its included `build_timeline.py` executed in dry-run mode. It resolved all ten selected visuals and produced the expected 1,476-frame plan after the test's duration edit. This checks the actual exported package without claiming a live Resolve connection.
+## Media inspection and handoff
 
-## Live AI check
+FFprobe **9.0.1** was installed locally with `npm.cmd run setup:media`. The downloaded Gyan archive matched its published SHA-256. Live inspection verified PNG dimensions, WAV duration/codecs, and VP8 stream metadata. The executable is under ignored `data/tools/`; it is not committed. Missing-probe behavior is also tested.
 
-`node tests/live-provider.mjs codex` **passed** through the actual installed Codex CLI, signed in with ChatGPT. It returned a short, relevant explanation of using Dynamic Zoom for a still image in Resolve. This verifies subscription authentication, subprocess execution, stdin context, and final-response extraction. The test is deliberately excluded from routine checks because it consumes a small amount of the subscription allowance.
+WebM captures can omit duration and expose a timestamp clock rather than a reliable footage frame rate. These facts remain unknown, with a warning, instead of reporting a misleading 1000 fps. Readiness does not treat incomplete final-render metadata as a completed check.
 
-This does not establish unlimited quota or guarantee future availability. The app reports failures and preserves the project when a provider's allowance or connection is unavailable. Claude Code was not found locally; that adapter still needs an installed and authenticated Pro/Max CLI for a live check.
+Generated FCPXML 1.10 passed validation against Apple's published DTD. Offline tests check escaped text, relative paths, rational timing, selected source trims, narration placement, and explicit gaps for short/missing visuals. This validates document structure and planned timing; live Resolve interpretation still needs a check on the installed release.
+
+## Local runtime and subscriptions
+
+The production server was restarted on `http://127.0.0.1:4317`. Health reports 0.2.0, and the existing v1 project opens through v2 migration without modifying its original manifest until a save. FFprobe is detected. Codex's installed CLI reports a ChatGPT subscription login.
+
+The previous version's explicit live Codex task passed, returning useful Resolve guidance through the actual CLI. This upgrade preserves the adapter and extends its text context with production metadata and review notes; routine tests did not submit another quota-consuming task. Remaining allowance is not inferred. Claude Code is not installed on this host and needs its own subscription sign-in before its adapter can be verified live.
 
 ## Resolve boundary
 
-Resolve was not detected in the standard Windows install and scripting locations. Therefore no live Resolve timeline import, native MCP connection, media playback, or final render is claimed.
+Resolve was not detected at the standard Windows installation path. A custom installation is possible; `ASTRA_RESOLVE_BIN` supports detection elsewhere. No live Resolve timeline import, native MCP connection, or final render is claimed.
 
-The optional Python helper is tested against a stand-in and validates returned timing during a real run. It remains experimental until verified in the user's Studio installation. The manual kit is a concrete, exportable workflow for Free or Studio; its actual editing and final-render steps require Resolve.
+The FCPXML rough cut is intended for Free or Studio. The optional Python helper requires Studio and checks the actual API's returned positions/durations. To complete local integration verification, extract a kit, create a Resolve project at the chosen frame rate, import `timeline.fcpxml`, relink the kit's media if requested, inspect every shot against `timeline.csv`, add source audio/music/effects as needed, align captions to speech, and render and watch an MP4. Import that finished render into the Production workspace for review and manual YouTube upload preparation.
 
-To finish verification on that installation: extract the sample kit, create a 24 fps project, import the ten stills, assemble according to the timing sheet, add recorded narration, inspect any helper-created timeline, render an MP4, and watch it outside Resolve. Confirm menus and capabilities against the installed release's documentation.
+Limits exercised here are validation boundaries and small real media workflows. No multi-gigabyte upload stress test, power-loss test, or public/multi-user deployment certification is claimed. This release is a personal local production companion; its server binds to loopback.

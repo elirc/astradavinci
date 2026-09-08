@@ -37,11 +37,12 @@ def make_plan(manifest, base_dir):
     """Validate the export and resolve assets before any Resolve mutation."""
     if not isinstance(manifest, dict):
         raise HandoffError("project.json must contain a project object.")
-    if type(manifest.get("schemaVersion")) is not int or manifest["schemaVersion"] != 1:
-        raise HandoffError("Only schemaVersion 1 is supported.")
+    if type(manifest.get("schemaVersion")) is not int or manifest["schemaVersion"] not in (1, 2):
+        raise HandoffError("Only schemaVersion 1 or 2 is supported.")
     fps = _number(manifest.get("fps"), "Project fps")
-    if fps != 24:
-        raise HandoffError("This first helper supports 24 fps only; use the manual guide for other rates.")
+    if fps not in (24, 25, 30, 50, 60):
+        raise HandoffError("Use 24, 25, 30, 50 or 60 fps; fractional rates need the manual guide.")
+    fps = int(fps)
     scenes = manifest.get("scenes")
     if not isinstance(scenes, list) or not scenes:
         raise HandoffError("The project needs at least one scene.")
@@ -77,40 +78,64 @@ def make_plan(manifest, base_dir):
             raise HandoffError(f"Scene {index} is shorter than one frame.")
         candidates = [a for a in assets if a.get("sceneId") == scene_id]
         visuals = [a for a in candidates if a.get("kind") in ("image", "video")]
-        if not visuals:
+        if not visuals and not scene.get("visualAssetId"):
             raise HandoffError(f"Scene {index} ({scene.get('title', scene_id)}) needs an image or video.")
-        # The app keeps imports in order. The most recently imported variant wins.
-        selected = [visuals[-1]]
+        # Explicit takes are stable across later imports; blank means newest.
+        visual_id = scene.get("visualAssetId")
+        visual = next((a for a in assets if a["id"] == visual_id and a["kind"] in ("image", "video")), None) if visual_id else visuals[-1]
+        if visual is None:
+            raise HandoffError(f"Scene {index} has an invalid selected visual asset.")
+        selected = [visual]
         narration = [a for a in candidates if a.get("kind") == "narration"]
-        if narration:
+        narration_id = scene.get("narrationAssetId")
+        if narration_id:
+            voice = next((a for a in assets if a["id"] == narration_id and a["kind"] == "narration"), None)
+            if voice is None:
+                raise HandoffError(f"Scene {index} has an invalid selected narration asset.")
+            selected.append(voice)
+        elif narration:
             selected.append(narration[-1])
         for asset in selected:
+            trim = _number(scene.get("narrationIn" if asset["kind"] == "narration" else "sourceIn", 0), "Source in")
+            if trim < 0:
+                raise HandoffError("Source in must not be negative.")
+            trim_frames = 0 if asset["kind"] == "image" else math.floor(trim * fps + 0.5)
+            source_duration = (asset.get("metadata") or {}).get("duration")
+            if source_duration is not None and asset["kind"] != "image":
+                source_total = math.floor(_number(source_duration, "Media duration") * fps + 0.000001)
+                if trim_frames >= source_total:
+                    raise HandoffError(f"Source in exceeds the duration of {asset['id']}.")
+                if asset["kind"] == "video" and source_total - trim_frames < frames:
+                    raise HandoffError(f"Selected video {asset['id']} is shorter than its scene after source in.")
             relative = asset.get("relativePath")
             if not isinstance(relative, str) or not relative:
                 raise HandoffError("Asset relativePath is missing; export the project again.")
-            portable = relative.replace("\\", "/")
+            if "\\" in relative:
+                raise HandoffError("Asset paths must use forward slashes.")
+            portable = relative
             if portable.startswith("/") or re.match(r"^[A-Za-z]:", portable):
                 raise HandoffError("Asset paths must be relative to the extracted export.")
-            if not portable.startswith("assets/"):
+            if not portable.startswith("assets/") or any(part in ("", ".", "..") for part in portable.split("/")):
                 raise HandoffError("Exported asset paths must begin with assets/.")
             path = (base / portable).resolve()
             try:
-                path.relative_to(base)
+                path.relative_to(base / "assets")
             except ValueError:
                 raise HandoffError("An asset path escapes the extracted export folder.") from None
             if not path.is_file():
                 raise HandoffError(f"Missing asset: {relative}. Extract the complete ZIP first.")
             entries.append({"sceneId": scene_id, "sceneTitle": scene.get("title", f"Scene {index}"),
                             "assetId": asset.get("id"), "kind": asset["kind"], "path": str(path),
-                            "relativePath": portable, "recordOffset": cursor, "frames": frames})
+                            "relativePath": portable, "recordOffset": cursor, "sourceInFrames": trim_frames,
+                            "frames": frames})
         cursor += frames
     identity = [{k: v for k, v in entry.items() if k != "path"} for entry in entries]
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:10]
     title = str(manifest.get("title") or "Untitled")[:55]
     project_id = re.sub(r"[^A-Za-z0-9_-]", "", str(manifest.get("id", "project")))[:12]
-    return {"timelineName": f"{title} - Astra {project_id} {digest}", "fps": 24,
+    return {"timelineName": f"{title} - Astra {project_id} {digest}", "fps": fps,
             "totalFrames": cursor, "entries": entries,
-            "notes": ["Latest imported visual and narration per scene are used.",
+            "notes": ["Explicit selected takes are used; blank selections use the latest assigned imports.",
                       "Video source audio, music, SFX, transitions, movement and subtitles are added manually.",
                       "Narration starts at its scene boundary and is limited to that scene."]}
 
@@ -168,7 +193,7 @@ def build_timeline(resolve, plan, end_frame_mode="exclusive"):
     if not project:
         raise HandoffError("Open a project in Resolve Studio first.")
     if _number(project.GetSetting("timelineFrameRate"), "Resolve project frame rate") != plan["fps"]:
-        raise HandoffError("Use a Resolve project configured to 24 fps before importing. Existing project settings were not changed.")
+        raise HandoffError(f"Use a Resolve project configured to {plan['fps']} fps before importing. Existing project settings were not changed.")
     name = plan["timelineName"]
     for index in range(1, int(project.GetTimelineCount()) + 1):
         existing = project.GetTimelineByIndex(index)
@@ -201,7 +226,7 @@ def build_timeline(resolve, plan, end_frame_mode="exclusive"):
         if not timeline or not project.SetCurrentTimeline(timeline):
             raise HandoffError("Could not create/select the new timeline. Inspect the reserved bin before retrying.")
         if _number(timeline.GetSetting("timelineFrameRate"), "New timeline frame rate") != plan["fps"]:
-            raise HandoffError("The new timeline did not inherit 24 fps. Inspect it and use the manual guide.")
+            raise HandoffError(f"The new timeline did not inherit {plan['fps']} fps. Inspect it and use the manual guide.")
         for kind in ("video", "audio"):
             if int(timeline.GetTrackCount(kind)) < 1 and not timeline.AddTrack(kind):
                 raise HandoffError(f"Could not create the {kind} track.")
@@ -211,18 +236,21 @@ def build_timeline(resolve, plan, end_frame_mode="exclusive"):
             if entry["kind"] == "video":
                 source_fps = _number(item.GetClipProperty("FPS"), "Video source FPS")
                 if source_fps != plan["fps"]:
-                    raise HandoffError(f"{entry['relativePath']} is {source_fps} fps. This helper requires 24 fps video to avoid ambiguous trims; use the manual guide for mixed rates.")
+                    raise HandoffError(f"{entry['relativePath']} is {source_fps} fps. This helper requires {plan['fps']} fps video to avoid ambiguous trims; use the FCPXML or manual guide for mixed rates.")
             frames = entry["frames"]
+            trim_frames = entry.get("sourceInFrames", 0)
             if entry["kind"] != "image":
                 source_frames = _positive_integer_property(item, "Frames", required=True)
-                if entry["kind"] == "video" and source_frames < frames:
+                if trim_frames >= source_frames:
+                    raise HandoffError(f"{entry['relativePath']} source in is beyond the available media.")
+                if entry["kind"] == "video" and source_frames - trim_frames < frames:
                     raise HandoffError(f"{entry['relativePath']} is shorter than its scene. Trim the scene in the app or select a longer clip.")
-                frames = min(frames, source_frames)
+                frames = min(frames, source_frames - trim_frames)
             start_value = item.GetClipProperty("Start")
             source_start = _number(start_value, "Source start frame") if start_value not in (None, "") else 0
             if source_start < 0 or int(source_start) != source_start:
                 raise HandoffError("Resolve reported an invalid source start frame; place this clip manually.")
-            source_start = int(source_start)
+            source_start = int(source_start) + trim_frames
             record = origin + entry["recordOffset"]
             info = {"mediaPoolItem": item, "startFrame": source_start,
                     "endFrame": source_start + frames - (1 if end_frame_mode == "inclusive" else 0),

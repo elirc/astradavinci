@@ -142,7 +142,7 @@ test('invalid manifests and repeated scene or asset IDs do not change saved data
   const f = await fixture(t), project = await f.create();
   const asset = { id: 'asset-one', sceneId: '', kind: 'image', filename: 'image.png', mime: 'image/png', size: 1, createdAt: new Date().toISOString() };
   const invalid = [
-    { ...project, schemaVersion: 2 },
+    { ...project, schemaVersion: 99 },
     { ...project, scenes: [scene('bad-duration', { duration: 0 })] },
     { ...project, scenes: [scene(), scene()] },
     { ...project, assets: [asset, asset] }
@@ -185,7 +185,7 @@ test('uploaded media downloads intact and exports as a readable portable ZIP wit
   assert.match(entries.get('timeline.csv').toString('utf8'), /"0","60","60"/);
   assert.match(entries.get('captions.srt').toString('utf8'), /00:00:00,000 --> 00:00:02,500/);
   assert.match(entries.get('script.md').toString('utf8'), /A little green survived\./);
-  assert.match(entries.get('START-HERE.md').toString('utf8'), /Start manually/);
+  assert.match(entries.get('START-HERE.md').toString('utf8'), /Manual fallback/);
 
   const importedForm = new FormData();
   importedForm.set('file', new Blob([entries.get('project.json')]), 'project.json');
@@ -210,7 +210,7 @@ test('invalid uploads, invented assets, and traversal IDs are rejected', async t
   assert.equal((await f.request('/api/projects/..%2F..%2Foutside')).status, 400);
   assert.equal((await f.request(`/api/projects/${project.id}/assets/..%2Fproject.json/file`)).status, 404);
   assert.deepEqual((await f.json(`/api/projects/${project.id}`)).body, project);
-  assert.deepEqual(await fs.readdir(f.dataRoot), ['projects']);
+  assert.deepEqual(await fs.readdir(path.join(f.dataRoot,'.uploads')), []);
 });
 
 test('removing a scene retains its original media as an unassigned downloadable asset', async t => {
@@ -239,13 +239,13 @@ test('shot-plan import keeps existing IDs, generates IDs for new scenes, and rej
   let project = await f.create();
   project = await f.save({ ...project, scenes: [scene()] });
   const response = await f.json(`/api/projects/${project.id}/import-plan`, {
-    method: 'POST', body: { text: `\`\`\`json\n${JSON.stringify({ scenes: [scene('first-shot', { title: 'A better beginning' }), scene('new-from-ai')] })}\n\`\`\`` }
+    method: 'POST', body: { expectedRevision:project.revision, text: `\`\`\`json\n${JSON.stringify({ scenes: [scene('first-shot', { title: 'A better beginning' }), scene('new-from-ai')] })}\n\`\`\`` }
   });
   assert.equal(response.status, 200);
   assert.equal(response.body.scenes[0].id, 'first-shot');
   assert.notEqual(response.body.scenes[1].id, 'new-from-ai');
   assert.notEqual(response.body.scenes[0].id, response.body.scenes[1].id);
-  const duplicate = await f.json(`/api/projects/${project.id}/import-plan`, { method: 'POST', body: { text: JSON.stringify({ scenes: [scene(), scene()] }) } });
+  const duplicate = await f.json(`/api/projects/${project.id}/import-plan`, { method: 'POST', body: { expectedRevision:response.body.revision, text: JSON.stringify({ scenes: [scene(), scene()] }) } });
   assert.equal(duplicate.status, 400);
   assert.deepEqual((await f.json(`/api/projects/${project.id}`)).body, response.body);
 });
@@ -315,4 +315,64 @@ test('startup marks an unfinished job interrupted without silently rerunning it'
   assert.equal(jobs[0].status, 'interrupted');
   assert.match(jobs[0].error, /app stopped/);
   assert.equal(runs, 0);
+});
+
+test('a complete ZIP round trip restores selected media, production fields and exact original bytes', async t=>{
+  const f=await fixture(t);let p=await f.create({fps:30});
+  p=await f.save({...p,scenes:[scene()]});p=await(await f.upload(p,{sceneId:'first-shot'})).json();
+  p=await f.save({...p,scenes:p.scenes.map(s=>({...s,visualAssetId:p.assets[0].id})),publishing:{...p.publishing,title:'Our first real upload',description:'Made in Resolve',thumbnailAssetId:p.assets[0].id},reviewNotes:[{id:'review-one',sceneId:'first-shot',time:1,text:'Hold the opening longer',resolved:false}]});
+  const zip=await f.request(`/api/projects/${p.id}/export`),bytes=Buffer.from(await zip.arrayBuffer());
+  assert.equal(zip.status,200);
+  const entries=unzipEntries(bytes);
+  for(const name of ['timeline.fcpxml','youtube.md','review-notes.csv','production-checklist.md'])assert.ok(entries.has(name));
+  assert.match(entries.get('youtube.md').toString(),/Our first real upload/);
+  const form=new FormData();form.set('file',new Blob([bytes]),'backup.zip');
+  const response=await f.request('/api/projects/import',{method:'POST',body:form});assert.equal(response.status,201);
+  const restored=await response.json();assert.notEqual(restored.id,p.id);assert.equal(restored.fps,30);assert.equal(restored.revision,0);
+  assert.deepEqual(restored.assets,p.assets);assert.deepEqual(restored.scenes,p.scenes);assert.deepEqual(restored.publishing,p.publishing);assert.deepEqual(restored.reviewNotes,p.reviewNotes);
+  const media=await f.request(`/api/projects/${restored.id}/assets/${restored.assets[0].id}/file`,{headers:{Range:'bytes=0-7'}});
+  assert.equal(media.status,206);assert.deepEqual(Buffer.from(await media.arrayBuffer()),pixel.subarray(0,8));
+  assert.match(media.headers.get('content-security-policy'),/sandbox/);
+  assert.deepEqual((await f.json(`/api/projects/${p.id}`)).body,p);
+  assert.deepEqual(await fs.readdir(path.join(f.dataRoot,'.uploads')),[]);
+});
+
+test('proposal review is read-only and rejects application after a concurrent edit',async t=>{
+  const f=await fixture(t);let p=await f.create();p=await f.save({...p,scenes:[scene()]});
+  const body={text:JSON.stringify({scenes:[{...p.scenes[0],title:'Reviewed title'}]}),expectedRevision:p.revision};
+  const preview=await f.json(`/api/projects/${p.id}/preview-plan`,{method:'POST',body});
+  assert.equal(preview.status,200);assert.deepEqual(preview.body.summary,{added:0,removed:0,changed:1});
+  assert.deepEqual((await f.json(`/api/projects/${p.id}`)).body,p);
+  p=await f.save({...p,notes:'Edited in a second tab'});
+  const stale=await f.json(`/api/projects/${p.id}/import-plan`,{method:'POST',body});assert.equal(stale.status,409);
+  assert.deepEqual((await f.json(`/api/projects/${p.id}`)).body,p);
+  const invalid=await f.json(`/api/projects/${p.id}/preview-plan`,{method:'POST',body:{expectedRevision:p.revision,text:JSON.stringify({scenes:[scene('invented'),scene('invented')]})}});assert.equal(invalid.status,400);
+});
+
+test('history routes restore a new revision and readiness reports missing files and final render',async t=>{
+  const f=await fixture(t);let p=await f.create();p=await f.save({...p,scenes:[scene()],publishing:{...p.publishing,title:'A video'},production:{...p.production,phase:'ready'}});
+  p=await(await f.upload(p,{sceneId:'first-shot'})).json();
+  let readiness=(await f.json(`/api/projects/${p.id}/readiness`)).body;
+  assert.equal(readiness.ready,false);assert.equal(readiness.checks.find(c=>c.id==='render').status,'blocked');
+  assert.equal(readiness.checks.find(c=>c.id==='visuals').status,'pass');
+  const revision=p.revision;p=await f.save({...p,title:'New title'});
+  const history=(await f.json(`/api/projects/${p.id}/history`)).body.history;
+  assert.deepEqual(history.map(h=>h.revision),[3,2,1,0]);
+  const restored=await f.json(`/api/projects/${p.id}/history/${revision}/restore`,{method:'POST',body:{expectedRevision:p.revision}});
+  assert.equal(restored.status,200);assert.equal(restored.body.title,'First film');assert.equal(restored.body.revision,p.revision+1);
+  assert.equal((await f.json(`/api/projects/${p.id}/history/0/restore`,{method:'POST',body:{expectedRevision:p.revision}})).status,409);
+  const asset=p.assets[0];await fs.unlink(path.join(f.store.dir(p.id),'assets',`${asset.id}.png`));
+  readiness=(await f.json(`/api/projects/${p.id}/readiness`)).body;assert.equal(readiness.checks.find(c=>c.id==='files').status,'blocked');
+  assert.equal((await f.request(`/api/projects/${p.id}/export`)).status,409);
+});
+
+test('disguised media is rejected, attribution is editable and corrupt projects do not hide healthy ones',async t=>{
+  const f=await fixture(t);let p=await f.create();
+  assert.equal((await f.upload(p,{bytes:Buffer.from('<script>alert(1)</script>')})).status,400);
+  p=await(await f.upload(p)).json();p=await f.save({...p,assets:p.assets.map(a=>({...a,source:'Camera original',license:'Shot by me',prompt:'No AI used'}))});
+  assert.equal(p.assets[0].license,'Shot by me');
+  await fs.mkdir(path.join(f.dataRoot,'projects','damaged'),{recursive:true});await fs.writeFile(path.join(f.dataRoot,'projects','damaged','project.json'),'{bad');
+  const list=(await f.json('/api/projects')).body;assert.equal(list.length,1);assert.equal(list[0].id,p.id);
+  assert.equal((await f.json('/api/storage/warnings')).body.warnings[0].id,'damaged');
+  assert.deepEqual(await fs.readdir(path.join(f.dataRoot,'.uploads')),[]);
 });

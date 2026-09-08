@@ -7,6 +7,9 @@ test('a beginner can edit, reopen, learn, import media, exchange a prompt, and e
   page.on('dialog', dialog => dialog.accept());
   // The fixture server supplies offline account status; all HTTP requests are real.
   await page.goto('/');
+  const initialProjects=await (await request.get('/api/projects')).json();
+  const sample=initialProjects.find((item:{title:string})=>item.title==='The last garden on Mars');
+  await page.getByLabel('Current project').selectOption(sample.id);
   await expect(page.getByRole('heading', { name: 'The last garden on Mars', exact: true })).toBeVisible();
   await expect(page.locator('.scene-card')).toHaveCount(10);
   await expect(page.locator('.scene-image').first()).toBeVisible();
@@ -56,11 +59,12 @@ test('a beginner can edit, reopen, learn, import media, exchange a prompt, and e
   await expect(page.getByLabel('Generated project prompt')).toHaveValue(/Browser test film/);
   await expect(page.getByRole('button', { name: 'Run with Codex', exact: true })).toBeDisabled();
   await page.getByLabel('Proposed scene JSON').fill('this is not JSON');
-  await page.getByRole('button', { name: 'Apply reviewed proposal', exact: true }).click();
+  await page.getByRole('button', { name: 'Review proposal', exact: true }).click();
   await expect(page.getByRole('alert')).toContainText('Paste a JSON object');
   await page.getByRole('button', { name: 'Dismiss error' }).click();
   project = await (await request.get(`/api/projects/${projectId}`)).json();
   await page.getByLabel('Proposed scene JSON').fill(JSON.stringify({ scenes: project.scenes.map((scene: { title: string }, index: number) => ({ ...scene, title: index === 0 ? 'A reviewed opening' : scene.title })) }));
+  await page.getByRole('button', { name: 'Review proposal', exact: true }).click();
   await page.getByRole('button', { name: 'Apply reviewed proposal', exact: true }).click();
   await expect(page.getByLabel('Proposed scene JSON')).toHaveValue('');
 

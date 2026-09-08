@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "resolve" / "build_timeline.py"
@@ -44,12 +45,13 @@ class Clip:
 
 
 class Timeline:
-    def __init__(self, name):
+    def __init__(self, name, fps=24):
         self.name = name
+        self.fps = fps
         self.tracks = {"video": [], "audio": []}
 
     def GetName(self): return self.name
-    def GetSetting(self, name): return "24"
+    def GetSetting(self, name): return str(self.fps)
     def GetTrackCount(self, kind): return 1
     def GetStartFrame(self): return 86400
     def GetItemListInTrack(self, kind, index): return self.tracks[kind]
@@ -64,6 +66,7 @@ class Pool:
         self.append_calls = 0
         self.duration_delta = 0
         self.fail_import = False
+        self.append_infos = []
 
     def GetRootFolder(self): return self.root
     def GetCurrentFolder(self): return self.current
@@ -83,13 +86,14 @@ class Pool:
         return [self.media.setdefault(path, Media(path)) for path in paths]
 
     def CreateEmptyTimeline(self, name):
-        result = Timeline(name)
+        result = Timeline(name, self.project.fps)
         self.project.timelines.append(result)
         return result
 
     def AppendToTimeline(self, infos):
         self.append_calls += 1
         info = infos[0]
+        self.append_infos.append(info)
         clip = Clip(info["recordFrame"], info["endFrame"] - info["startFrame"] + self.duration_delta)
         kind = "audio" if info["mediaType"] == 2 else "video"
         self.project.current.tracks[kind].append(clip)
@@ -271,6 +275,79 @@ console.log(JSON.stringify({ rows: timelineRows(project), csv: timelineCsv(proje
         after = self.plan()
         self.assertEqual(after["entries"][0]["assetId"], "new")
         self.assertNotEqual(before["timelineName"], after["timelineName"])
+
+    def test_selected_take_remains_stable_after_importing_later_variant(self):
+        self.manifest["schemaVersion"] = 2
+        self.manifest["scenes"][0]["visualAssetId"] = "a1"
+        before = self.plan()
+        self.manifest["assets"].append({"id":"new", "sceneId":"s1", "kind":"image", "relativePath":"assets/new.png"})
+        self.assertEqual(self.plan()["entries"][0]["assetId"], "a1")
+        self.assertEqual(before["timelineName"], self.plan()["timelineName"])
+        self.manifest["scenes"][0]["visualAssetId"] = "a2"
+        self.assertEqual(self.plan()["entries"][0]["assetId"], "a2")
+        self.manifest["scenes"][0]["visualAssetId"] = "a3"
+        with self.assertRaisesRegex(handoff.HandoffError, "invalid selected visual"):
+            self.plan()
+
+    def test_30fps_source_and_voice_trims_apply_and_read_back(self):
+        self.manifest.update(schemaVersion=2, fps=30)
+        self.manifest["scenes"][0].update(sourceIn=2.02, narrationIn=1.0)
+        self.manifest["assets"][0]["kind"] = "video"
+        visual = str((self.base / "assets/one.png").resolve())
+        voice = str((self.base / "assets/voice.wav").resolve())
+        self.resolve.project.fps = "30"
+        self.resolve.project.pool.media[visual] = Media(visual, fps=30, frames=300, start=100)
+        self.resolve.project.pool.media[voice] = Media(voice, fps=30, frames=90)
+        result = handoff.build_timeline(self.resolve, self.plan())
+        self.assertEqual(result["totalFrames"], 300)
+        infos = self.resolve.project.pool.append_infos
+        self.assertEqual((infos[0]["startFrame"], infos[0]["endFrame"]), (161, 341))
+        self.assertEqual((infos[1]["startFrame"], infos[1]["endFrame"]), (30, 90))
+        self.assertEqual(infos[2]["recordFrame"], 86580)
+
+    def test_invalid_trims_and_selected_voice_fail_before_mutation(self):
+        self.manifest["scenes"][0]["sourceIn"] = -0.1
+        with self.assertRaisesRegex(handoff.HandoffError, "must not be negative"):
+            self.plan()
+        self.manifest["scenes"][0]["sourceIn"] = 2
+        self.manifest["assets"][0].update(kind="video",metadata={"duration":7})
+        with self.assertRaisesRegex(handoff.HandoffError, "shorter than its scene"):
+            self.plan()
+        self.manifest["assets"][0]["metadata"]["duration"] = 2
+        with self.assertRaisesRegex(handoff.HandoffError, "exceeds"):
+            self.plan()
+        self.manifest["scenes"][0].update(sourceIn=0,narrationAssetId="a1")
+        with self.assertRaisesRegex(handoff.HandoffError, "invalid selected narration"):
+            self.plan()
+
+    @unittest.skipUnless(shutil.which("node") and (MODULE_PATH.parents[1] / "node_modules/zod").is_dir(), "Install npm dependencies")
+    def test_fcpxml_is_parseable_portable_and_preserves_offsets_selected_takes_and_gaps(self):
+        self.manifest.update(schemaVersion=2, fps=30, aspectRatio="9:16", revision=4, title='A & B <film> "one"')
+        self.manifest["scenes"][0].update(sourceIn=2, narrationIn=1, visualAssetId="a1")
+        self.manifest["assets"][0].update(kind="video",metadata={"duration":5,"fps":30000/1001,"width":1920,"height":1080})
+        self.manifest["assets"][2]["metadata"] = {"duration":3}
+        self.manifest["assets"] = [a for a in self.manifest["assets"] if a["id"] != "a2"]
+        for asset in self.manifest["assets"]:
+            asset["filename"] = Path(asset["relativePath"]).name
+        script = """
+import { makeFcpXml } from './server/handoff.mjs';
+let input=''; for await(const chunk of process.stdin) input+=chunk;
+console.log(makeFcpXml(JSON.parse(input)));
+"""
+        result = subprocess.run([shutil.which("node"),"--input-type=module","-e",script],input=json.dumps(self.manifest),text=True,capture_output=True,cwd=MODULE_PATH.parents[1],timeout=30,check=True)
+        doc=ET.fromstring(result.stdout)
+        self.assertEqual(doc.attrib["version"],"1.10")
+        self.assertEqual(doc.find("library/event/project").attrib["name"], 'A & B <film> "one" - rough cut r4')
+        sequence=doc.find("library/event/project/sequence")
+        self.assertEqual(sequence.attrib["duration"],"300/30s")
+        gaps=sequence.findall("spine/gap")
+        self.assertEqual([g.attrib["offset"] for g in gaps],["0/30s","180/30s"])
+        visual,voice=gaps[0].findall("asset-clip")
+        self.assertEqual((visual.attrib["start"],visual.attrib["duration"]),("60/30s","90/30s"))
+        self.assertEqual((voice.attrib["start"],voice.attrib["duration"]),("30/30s","60/30s"))
+        self.assertEqual(gaps[1].findall("asset-clip"),[])
+        self.assertEqual([r.attrib["src"] for r in doc.findall("resources/asset/media-rep")],["./assets/a1.png","./assets/a3.wav"])
+        self.assertTrue(any(f.attrib.get("frameDuration")=="1001/30000s" for f in doc.findall("resources/format")))
 
     def test_missing_visual_and_nonfinite_duration_fail_before_connection(self):
         original = copy.deepcopy(self.manifest)
